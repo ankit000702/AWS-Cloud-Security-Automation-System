@@ -1,0 +1,347 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cloud security incident response demo with EventBridge, Lambda, SNS and automated remediation.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address for SNS notifications. Confirm the subscription email after deployment.
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  DemoVulnerableBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      Tags:
+        - Key: Project
+          Value: CloudSecurityIncidentResponse
+        - Key: Environment
+          Value: Demo
+
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Cloud Security Incident Alerts
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      TopicArn: !Ref SecurityAlertsTopic
+
+  AlertLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishSecurityAlerts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref SecurityAlertsTopic
+
+  AlertLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: CloudSecurity-Alert
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt AlertLambdaRole.Arn
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref SecurityAlertsTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+
+          sns = boto3.client("sns")
+
+          def handler(event, context):
+              detail = event.get("detail", {})
+              message = {
+                  "alert": "Suspicious AWS API activity detected",
+                  "event_source": detail.get("eventSource", "unknown"),
+                  "event_name": detail.get("eventName", "unknown"),
+                  "user_identity": detail.get("userIdentity", {}),
+                  "source_ip": detail.get("sourceIPAddress", "unknown"),
+                  "event_time": detail.get("eventTime", "unknown"),
+                  "request_parameters": detail.get("requestParameters", {})
+              }
+              sns.publish(
+                  TopicArn=os.environ["TOPIC_ARN"],
+                  Subject="AWS Cloud Security Alert",
+                  Message=json.dumps(message, default=str, indent=2)
+              )
+              print(json.dumps(message, default=str))
+              return {"status": "alert_sent"}
+
+  S3RemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ProtectDemoBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutBucketPublicAccessBlock
+                Resource: !GetAtt DemoVulnerableBucket.Arn
+
+  S3RemediationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: CloudSecurity-S3-Remediation
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt S3RemediationRole.Arn
+      Environment:
+        Variables:
+          DEMO_BUCKET: !Ref DemoVulnerableBucket
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+
+          s3 = boto3.client("s3")
+
+          def handler(event, context):
+              detail = event.get("detail", {})
+              params = detail.get("requestParameters") or {}
+              bucket = params.get("bucketName") or params.get("BucketName")
+              expected = os.environ["DEMO_BUCKET"]
+
+              if bucket != expected:
+                  print("Ignoring bucket outside this demo stack.")
+                  return {"status": "ignored"}
+
+              s3.put_public_access_block(
+                  Bucket=bucket,
+                  PublicAccessBlockConfiguration={
+                      "BlockPublicAcls": True,
+                      "IgnorePublicAcls": True,
+                      "BlockPublicPolicy": True,
+                      "RestrictPublicBuckets": True
+                  }
+              )
+              print(f"Restored all public-access-block protections on {bucket}")
+              return {"status": "remediated", "bucket": bucket}
+
+  SecurityGroupRemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RemoveRiskyDemoIngress
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: '*'
+
+  SecurityGroupRemediationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: CloudSecurity-SG-Remediation
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt SecurityGroupRemediationRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+
+          ec2 = boto3.client("ec2")
+          OPEN_CIDRS = {"0.0.0.0/0", "::/0"}
+          SENSITIVE_PORTS = {22, 3389}
+
+          def risky_port(permission):
+              protocol = permission.get("IpProtocol")
+              if protocol == "-1":
+                  return True
+              start = permission.get("FromPort")
+              end = permission.get("ToPort")
+              if start is None or end is None:
+                  return False
+              return any(start <= port <= end for port in SENSITIVE_PORTS)
+
+          def handler(event, context):
+              params = (event.get("detail", {}).get("requestParameters") or {})
+              group_id = params.get("groupId") or params.get("GroupId")
+              if not group_id:
+                  print("No security group ID in event; nothing changed.")
+                  return {"status": "skipped"}
+
+              response = ec2.describe_security_groups(GroupIds=[group_id])
+              revoked = 0
+
+              for group in response.get("SecurityGroups", []):
+                  tags = {tag.get("Key"): tag.get("Value") for tag in group.get("Tags", [])}
+                  if tags.get("Project") != "CloudSecurityIncidentResponse":
+                      print(f"Ignoring untagged/non-demo security group {group_id}")
+                      continue
+                  for permission in group.get("IpPermissions", []):
+                      if not risky_port(permission):
+                          continue
+
+                      protocol = permission.get("IpProtocol")
+                      revoke = {"IpProtocol": protocol}
+                      if protocol != "-1":
+                          revoke["FromPort"] = permission["FromPort"]
+                          revoke["ToPort"] = permission["ToPort"]
+
+                      for item in permission.get("IpRanges", []):
+                          if item.get("CidrIp") in OPEN_CIDRS:
+                              ec2.revoke_security_group_ingress(
+                                  GroupId=group_id,
+                                  IpPermissions=[{**revoke, "IpRanges": [item]}]
+                              )
+                              revoked += 1
+
+                      for item in permission.get("Ipv6Ranges", []):
+                          if item.get("CidrIpv6") in OPEN_CIDRS:
+                              ec2.revoke_security_group_ingress(
+                                  GroupId=group_id,
+                                  IpPermissions=[{**revoke, "Ipv6Ranges": [item]}]
+                              )
+                              revoked += 1
+
+              print(f"Revoked {revoked} unrestricted sensitive ingress entries from {group_id}")
+              return {"status": "checked", "group_id": group_id, "revoked_entries": revoked}
+
+  S3AlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Detect S3 bucket policy and public-access configuration changes.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - s3.amazonaws.com
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - PutBucketPublicAccessBlock
+            - DeletePublicAccessBlock
+      Targets:
+        - Id: AlertLambdaTarget
+          Arn: !GetAtt AlertLambda.Arn
+        - Id: S3RemediationTarget
+          Arn: !GetAtt S3RemediationLambda.Arn
+
+  SecurityGroupAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Detect security group ingress authorization attempts.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+          eventName:
+            - AuthorizeSecurityGroupIngress
+      Targets:
+        - Id: AlertLambdaTarget
+          Arn: !GetAtt AlertLambda.Arn
+        - Id: SecurityGroupRemediationTarget
+          Arn: !GetAtt SecurityGroupRemediationLambda.Arn
+
+  AllowS3RuleToInvokeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3AlertRule.Arn
+
+  AllowSGRuleToInvokeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupAlertRule.Arn
+
+  AllowS3RuleToInvokeRemediation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref S3RemediationLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3AlertRule.Arn
+
+  AllowSGRuleToInvokeRemediation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SecurityGroupRemediationLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupAlertRule.Arn
+
+Outputs:
+  DemoBucketName:
+    Description: Name of the simulated S3 bucket.
+    Value: !Ref DemoVulnerableBucket
+  AlertsTopicArn:
+    Description: SNS topic receiving security alerts.
+    Value: !Ref SecurityAlertsTopic
+  AlertLambdaName:
+    Value: !Ref AlertLambda
+  S3RemediationLambdaName:
+    Value: !Ref S3RemediationLambda
+  SecurityGroupRemediationLambdaName:
+    Value: !Ref SecurityGroupRemediationLambda
